@@ -27,9 +27,11 @@ const (
 
 type Config struct {
 	// Version is informational for now; the control plane will assign it.
-	Version  uint64    `json:"version"`
-	Services []Service `json:"services"`
-	Routes   []Route   `json:"routes"`
+	Version      uint64        `json:"version"`
+	Services     []Service     `json:"services"`
+	Routes       []Route       `json:"routes"`
+	Consumers    []Consumer    `json:"consumers"`
+	JWTProviders []JWTProvider `json:"jwt_providers"`
 }
 
 // Service is a logical backend: a set of targets plus how to talk to them.
@@ -65,6 +67,14 @@ type Route struct {
 	PreserveHost bool `json:"preserve_host"`
 	// Priority breaks ties between routes matching at the same path depth.
 	Priority int `json:"priority"`
+
+	// Filters, applied in a fixed order: cors, auth, rate_limit, body limit.
+	// CORS runs first so preflights need no credentials and so that 401/429
+	// responses still carry CORS headers a browser can read.
+	CORS         *CORS      `json:"cors"`
+	Auth         *Auth      `json:"auth"`
+	RateLimit    *RateLimit `json:"rate_limit"`
+	MaxBodyBytes int64      `json:"max_body_bytes"` // 0 = unlimited
 }
 
 type PathMatch struct {
@@ -171,6 +181,8 @@ func (c *Config) Normalize() error {
 		}
 	}
 
+	consumers, providers := c.normalizeIdentity(add)
+
 	routes := make(map[string]struct{}, len(c.Routes))
 	for i := range c.Routes {
 		r := &c.Routes[i]
@@ -202,6 +214,7 @@ func (c *Config) Normalize() error {
 				add("route %q: method %q must be an upper-case token such as GET", r.Name, m)
 			}
 		}
+		r.normalizeSecurity(add, consumers, providers)
 	}
 
 	return errors.Join(errs...)

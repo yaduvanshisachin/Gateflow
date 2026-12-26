@@ -3,14 +3,14 @@ package gateway
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
-	"net"
 	"net/http"
 	"path"
 	"strings"
+
+	"apigw/dataplane/internal/filter"
 )
 
-const requestIDHeader = "X-Request-Id"
+const requestIDHeader = filter.RequestIDHeader
 
 // statusRecorder captures the status code and body size for the access log.
 type statusRecorder struct {
@@ -53,19 +53,9 @@ func (r *statusRecorder) Flush() {
 // keeps streaming (SSE) and, later, WebSocket upgrades working through us.
 func (r *statusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
-// writeError sends the gateway's own errors (as opposed to upstream ones) as
-// JSON, tagged with the request ID so a user can quote it in a bug report.
+// writeError sends the gateway's own errors (as opposed to upstream ones).
 func writeError(w http.ResponseWriter, status int, code, msg string) {
-	h := w.Header()
-	h.Set("Content-Type", "application/json")
-	h.Set("X-Content-Type-Options", "nosniff")
-	body := map[string]string{
-		"error":      code,
-		"message":    msg,
-		"request_id": h.Get(requestIDHeader),
-	}
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(body)
+	filter.WriteError(w, status, code, msg)
 }
 
 // requestID keeps a well-formed inbound ID (so traces can span systems) and
@@ -129,12 +119,10 @@ func joinPath(base, p string) string {
 	return strings.TrimRight(base, "/") + p
 }
 
-// clientIP is the direct TCP peer. Because we drop client-supplied
-// X-Forwarded-* headers, this is the only address we can vouch for.
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
+// isPreflight recognizes a CORS preflight: OPTIONS carrying both Origin and
+// Access-Control-Request-Method.
+func isPreflight(r *http.Request) bool {
+	return r.Method == http.MethodOptions &&
+		r.Header.Get("Origin") != "" &&
+		r.Header.Get("Access-Control-Request-Method") != ""
 }

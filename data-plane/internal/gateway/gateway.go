@@ -1,5 +1,6 @@
-// Package gateway is the data plane's request path: match a route, pick an
-// upstream target, proxy the request, and write one access-log line.
+// Package gateway is the data plane's request path: match a route, run the
+// route's filter chain (cors, auth, rate limit, body limit), pick an upstream
+// target, proxy the request, and write one access-log line.
 package gateway
 
 import (
@@ -11,6 +12,7 @@ import (
 
 	"apigw/dataplane/internal/balancer"
 	"apigw/dataplane/internal/config"
+	"apigw/dataplane/internal/filter"
 )
 
 // drainDelay is how long a replaced Runtime keeps its idle upstream
@@ -29,7 +31,7 @@ func New(log *slog.Logger) *Gateway {
 // Apply compiles cfg and, only if that succeeds, atomically swaps it in.
 // On error the previous config keeps serving.
 func (g *Gateway) Apply(cfg *config.Config) error {
-	rt, err := Compile(cfg)
+	rt, err := Compile(cfg, g.log)
 	if err != nil {
 		return err
 	}
@@ -62,7 +64,7 @@ func (g *Gateway) Status() (Status, bool) {
 
 // reqState is per-request scratch space shared between ServeHTTP, the proxy's
 // Rewrite/ErrorHandler hooks and the access log. It travels in the context.
-// Phase 2's filter chain will grow this into the RequestContext.
+// (What filters publish goes in filter.Info, which lives in the same context.)
 type reqState struct {
 	route        *routeRT
 	target       *balancer.Target
@@ -83,11 +85,17 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	rec := &statusRecorder{ResponseWriter: w}
 	st := &reqState{}
+	info := &filter.Info{}
 
 	id := requestID(r)
 	r.Header.Set(requestIDHeader, id) // forwarded to the upstream
 	rec.Header().Set(requestIDHeader, id)
-	r = r.WithContext(context.WithValue(r.Context(), stateKey{}, st))
+	// Identity headers are the gateway's to set. Dropping any client-supplied
+	// copy means an upstream can trust X-Consumer-Name whenever it is present.
+	r.Header.Del(filter.ConsumerHeader)
+
+	ctx := context.WithValue(r.Context(), stateKey{}, st)
+	r = r.WithContext(filter.WithInfo(ctx, info))
 
 	defer func() { g.logAccess(r, rec, st, id, start) }()
 
@@ -101,6 +109,16 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	p := cleanPath(r.URL.Path)
 	res, ok := rt.router.Match(r.Host, r.Method, p)
+	if !ok && isPreflight(r) {
+		// A browser preflights with OPTIONS, but a route usually lists only the
+		// real method (say GET). Route the preflight as the request it asks
+		// permission for, and only if that route has CORS configured: without
+		// it nobody would answer the preflight and it would reach the upstream.
+		alt, altOK := rt.router.Match(r.Host, r.Header.Get("Access-Control-Request-Method"), p)
+		if altOK && alt.Value.hasCORS {
+			res, ok = alt, true
+		}
+	}
 	if !ok {
 		writeError(rec, http.StatusNotFound, "route_not_found", "no route matches this request")
 		return
@@ -112,14 +130,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		upstreamPath = stripPrefix(p, res.Path)
 	}
 	st.route = route
-	st.target = route.svc.lb.Next()
 	st.upstreamPath = upstreamPath
 
-	ctx, cancel := context.WithTimeout(r.Context(), route.svc.requestTimeout)
-	defer cancel()
-	r = r.WithContext(ctx)
-
-	route.svc.proxy.ServeHTTP(rec, r)
+	// cors -> auth -> rate limit -> body limit -> upstream (see compile).
+	route.handler.ServeHTTP(rec, r)
 }
 
 func (g *Gateway) logAccess(r *http.Request, rec *statusRecorder, st *reqState, id string, start time.Time) {
@@ -137,7 +151,7 @@ func (g *Gateway) logAccess(r *http.Request, rec *statusRecorder, st *reqState, 
 		slog.Int("status", status),
 		slog.Int64("bytes", rec.bytes),
 		slog.Float64("duration_ms", float64(time.Since(start).Microseconds())/1000),
-		slog.String("client_ip", clientIP(r)),
+		slog.String("client_ip", filter.ClientIP(r)),
 		slog.String("user_agent", r.UserAgent()),
 	}
 	if st.route != nil {
@@ -147,6 +161,16 @@ func (g *Gateway) logAccess(r *http.Request, rec *statusRecorder, st *reqState, 
 	}
 	if st.target != nil {
 		attrs = append(attrs, slog.String("upstream", st.target.URL.Host))
+	}
+	if info := filter.InfoFrom(r.Context()); info != nil {
+		if info.Consumer != "" {
+			attrs = append(attrs, slog.String("consumer", info.Consumer))
+		}
+		// Why a filter stopped the request, e.g. "auth_jwt:expired". The client
+		// is deliberately told less than this.
+		if info.Rejected != "" {
+			attrs = append(attrs, slog.String("rejected", info.Rejected))
+		}
 	}
 	if st.err != "" {
 		attrs = append(attrs, slog.String("error", st.err))
